@@ -1,0 +1,435 @@
+diff --git a/core/agent.py b/core/agent.py
+index fec6815..2c47058 100644
+--- a/core/agent.py
++++ b/core/agent.py
+@@ -771,37 +771,13 @@ def fire_due_schedules() -> list:
+     the result up with ``job_output`` on its next turn. A timer that carries only
+     a note is a reminder.
+     """
+-    fired = []
+-    for entry in schedule_module.due():
+-        job_id = ""
+-        result = "reminder"
+-        if entry.get("command"):
+-            res = mcp_tools.call_tool(
+-                "run_job", {"command": entry["command"], "_origin": "cli"})
+-            if isinstance(res, dict):
+-                job_id = str(res.get("job_id") or "")
+-                result = (("started job %s" % job_id) if job_id
+-                          else str(res.get("error") or "not started"))
+-        schedule_module.mark_fired(entry["id"], job_id=job_id, result=result)
+-        logger.info("Schedule '%s' fired (%s)", entry.get("label"), result)
+-        fired.append(entry)
+-    return fired
++    return schedule_module.fire_due_jobs()
+ 
+ 
+ def start_scheduler(interval: float = 5.0):
+     """Daemon thread that fires due timers; it must never keep the process alive."""
+ 
+-    def _loop():
+-        while True:
+-            try:
+-                fire_due_schedules()
+-            except Exception as exc:            # a timer must never take the node down
+-                logger.warning("Scheduler iteration failed: %s", exc)
+-            time.sleep(max(1.0, interval))
+-
+-    thread = threading.Thread(target=_loop, name="mesh-scheduler", daemon=True)
+-    thread.start()
+-    return thread
++    return schedule_module.start_scheduler(interval=interval)
+ 
+ 
+ def main() -> None:
+diff --git a/core/schedule.py b/core/schedule.py
+index 25b5421..7fc377c 100644
+--- a/core/schedule.py
++++ b/core/schedule.py
+@@ -36,8 +36,10 @@ Public interface::
+ from __future__ import annotations
+ 
+ import json
++import logging
+ import os
+ import tempfile
++import threading
+ import time
+ import uuid
+ from datetime import datetime, timedelta
+@@ -49,6 +51,8 @@ SCHEDULE_FILE = "schedules.json"
+ #: Fired continuations kept for the history (and for a later acknowledgment).
+ MAX_CONTINUATIONS = 20
+ KINDS = ("after", "every", "at")
++_STORE_LOCK = threading.RLock()
++_FIRE_LOCK = threading.Lock()
+ 
+ 
+ def _path() -> str:
+@@ -66,42 +70,45 @@ def _iso(ts: Optional[float]) -> str:
+ 
+ 
+ def _read() -> Dict[str, Any]:
+-    try:
+-        payload = json.load(open(_path(), "r", encoding="utf-8"))
+-    except Exception:
+-        return {"items": [], "continuations": []}
+-    if not isinstance(payload, dict):
+-        return {"items": [], "continuations": []}
+-    items = payload.get("items")
+-    continuations = payload.get("continuations")
+-    return {
+-        "items": [item for item in items if isinstance(item, dict)] if isinstance(items, list) else [],
+-        "continuations": ([c for c in continuations if isinstance(c, dict)]
+-                          if isinstance(continuations, list) else []),
+-    }
++    with _STORE_LOCK:
++        try:
++            with open(_path(), "r", encoding="utf-8") as handle:
++                payload = json.load(handle)
++        except Exception:
++            return {"items": [], "continuations": []}
++        if not isinstance(payload, dict):
++            return {"items": [], "continuations": []}
++        items = payload.get("items")
++        continuations = payload.get("continuations")
++        return {
++            "items": [item for item in items if isinstance(item, dict)] if isinstance(items, list) else [],
++            "continuations": ([c for c in continuations if isinstance(c, dict)]
++                              if isinstance(continuations, list) else []),
++        }
+ 
+ 
+ def _write(payload: Dict[str, Any]) -> None:
+-    directory = control.control_dir()
+-    os.makedirs(directory, mode=0o700, exist_ok=True)
+-    fd, temporary = tempfile.mkstemp(prefix=".schedule-", dir=directory)
+-    try:
+-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+-            json.dump(payload, handle, ensure_ascii=False, indent=2)
+-            handle.write("\n")
+-            handle.flush()
+-            os.fsync(handle.fileno())
++    with _STORE_LOCK:
++        directory = control.control_dir()
++        os.makedirs(directory, mode=0o700, exist_ok=True)
++        fd, temporary = tempfile.mkstemp(prefix=".schedule-", dir=directory)
+         try:
+-            os.chmod(temporary, 0o600)
+-        except OSError:
+-            pass
+-        os.replace(temporary, _path())
+-    except Exception:
+-        try:
+-            os.unlink(temporary)
+-        except OSError:
+-            pass
+-        raise
++            with os.fdopen(fd, "w", encoding="utf-8") as handle:
++                json.dump(payload, handle, ensure_ascii=False, indent=2)
++                handle.write("\n")
++                handle.flush()
++                os.fsync(handle.fileno())
++            try:
++                os.chmod(temporary, 0o600)
++            except OSError:
++                pass
++            os.replace(temporary, _path())
++        except Exception:
++            try:
++                os.unlink(temporary)
++            except OSError:
++                pass
++            raise
+ 
+ 
+ def _parse_at(value: str) -> Optional[float]:
+@@ -188,14 +195,16 @@ def add(label: str, command: str = "", note: str = "", after_sec: Any = None,
+     else:
+         raise ValueError("one of after_sec, every_sec or at is required")
+ 
+-    payload = _read()
+-    payload["items"].append(entry)
+-    _write(payload)
++    with _STORE_LOCK:
++        payload = _read()
++        payload["items"].append(entry)
++        _write(payload)
+     return entry
+ 
+ 
+ def list_all() -> Dict[str, Any]:
+-    payload = _read()
++    with _STORE_LOCK:
++        payload = _read()
+     return {
+         "items": [
+             dict(item, due_at_iso=_iso(float(item.get("due_at") or 0)),
+@@ -207,16 +216,17 @@ def list_all() -> Dict[str, Any]:
+ 
+ 
+ def cancel(schedule_id: str) -> bool:
+-    payload = _read()
+-    target = str(schedule_id or "").strip()
+-    found = False
+-    for item in payload["items"]:
+-        if item.get("id") == target and item.get("status") == "active":
+-            item["status"] = "cancelled"
+-            found = True
+-    if found:
+-        _write(payload)
+-    return found
++    with _STORE_LOCK:
++        payload = _read()
++        target = str(schedule_id or "").strip()
++        found = False
++        for item in payload["items"]:
++            if item.get("id") == target and item.get("status") == "active":
++                item["status"] = "cancelled"
++                found = True
++        if found:
++            _write(payload)
++        return found
+ 
+ 
+ def due(now: Optional[float] = None) -> List[Dict[str, Any]]:
+@@ -236,41 +246,42 @@ def mark_fired(schedule_id: str, job_id: str = "", result: str = "",
+                now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+     """Record one firing: an ``every`` timer rolls forward, the others finish."""
+     now = _now() if now is None else now
+-    payload = _read()
+-    fired = None
+-    for item in payload["items"]:
+-        if item.get("id") != schedule_id or item.get("status") != "active":
+-            continue
+-        item["fired_count"] = int(item.get("fired_count") or 0) + 1
+-        item["last_fired_at"] = now
+-        item["last_job_id"] = str(job_id or "")
+-        item["last_result"] = str(result or "")[:500]
+-        due_at = float(item.get("due_at") or now)
+-        if item.get("kind") == "every":
+-            every = int(item.get("every_sec") or 60)
+-            item["due_at"] = max(due_at, now) + every if due_at >= now else now + every
+-        elif item.get("kind") == "at":
+-            item["due_at"] = _parse_at(str(item.get("at") or "")) or (now + 86400)
+-        else:
+-            item["status"] = "done"
+-        fired = dict(item)
+-        continuation = {
+-            "id": uuid.uuid4().hex[:12],
+-            "schedule_id": item["id"],
+-            "label": item.get("label", ""),
+-            "note": item.get("note", ""),
+-            "command": item.get("command", ""),
+-            "fired_at": now,
+-            "fired_at_iso": _iso(now),
+-            "job_id": str(job_id or ""),
+-            "result": str(result or "")[:500],
+-        }
+-        continuations = [continuation] + payload["continuations"]
+-        payload["continuations"] = continuations[:MAX_CONTINUATIONS]
+-        break
+-    if fired is not None:
+-        _write(payload)
+-    return fired
++    with _STORE_LOCK:
++        payload = _read()
++        fired = None
++        for item in payload["items"]:
++            if item.get("id") != schedule_id or item.get("status") != "active":
++                continue
++            item["fired_count"] = int(item.get("fired_count") or 0) + 1
++            item["last_fired_at"] = now
++            item["last_job_id"] = str(job_id or "")
++            item["last_result"] = str(result or "")[:500]
++            due_at = float(item.get("due_at") or now)
++            if item.get("kind") == "every":
++                every = int(item.get("every_sec") or 60)
++                item["due_at"] = max(due_at, now) + every if due_at >= now else now + every
++            elif item.get("kind") == "at":
++                item["due_at"] = _parse_at(str(item.get("at") or "")) or (now + 86400)
++            else:
++                item["status"] = "done"
++            fired = dict(item)
++            continuation = {
++                "id": uuid.uuid4().hex[:12],
++                "schedule_id": item["id"],
++                "label": item.get("label", ""),
++                "note": item.get("note", ""),
++                "command": item.get("command", ""),
++                "fired_at": now,
++                "fired_at_iso": _iso(now),
++                "job_id": str(job_id or ""),
++                "result": str(result or "")[:500],
++            }
++            continuations = [continuation] + payload["continuations"]
++            payload["continuations"] = continuations[:MAX_CONTINUATIONS]
++            break
++        if fired is not None:
++            _write(payload)
++        return fired
+ 
+ 
+ def pendings() -> List[Dict[str, Any]]:
+@@ -280,17 +291,18 @@ def pendings() -> List[Dict[str, Any]]:
+ 
+ def ack(continuation_id: str = "") -> int:
+     """Acknowledge one continuation (or all with an empty id); returns the count."""
+-    payload = _read()
+-    target = str(continuation_id or "").strip()
+-    if target:
+-        kept = [c for c in payload["continuations"] if c.get("id") != target]
+-    else:
+-        kept = []
+-    removed = len(payload["continuations"]) - len(kept)
+-    if removed:
+-        payload["continuations"] = kept
+-        _write(payload)
+-    return removed
++    with _STORE_LOCK:
++        payload = _read()
++        target = str(continuation_id or "").strip()
++        if target:
++            kept = [c for c in payload["continuations"] if c.get("id") != target]
++        else:
++            kept = []
++        removed = len(payload["continuations"]) - len(kept)
++        if removed:
++            payload["continuations"] = kept
++            _write(payload)
++        return removed
+ 
+ 
+ def summary() -> Dict[str, Any]:
+@@ -318,3 +330,48 @@ def brief(limit: int = 3) -> str:
+                         (" job=" + item["job_id"]) if item.get("job_id") else "",
+                         item.get("id") or "?"))
+     return "\n".join(lines)
++
++
++def fire_due_jobs() -> list:
++    """Dispatch due entries through the same guarded tool path in both modes."""
++    from core import mcp_tools
++
++    with _FIRE_LOCK:
++        fired = []
++        for entry in due():
++            job_id = ""
++            result = "reminder"
++            if entry.get("command"):
++                try:
++                    response = mcp_tools.call_tool(
++                        "run_job", {"command": entry["command"], "_origin": "cli"})
++                    if isinstance(response, dict):
++                        job_id = str(response.get("job_id") or "")
++                        result = ("started job %s" % job_id if job_id
++                                  else str(response.get("error") or "not started"))
++                except Exception as exc:
++                    result = "error: %s" % exc
++                    logging.getLogger(__name__).warning(
++                        "Schedule '%s' execution failed: %s", entry.get("label"), exc)
++            mark_fired(entry["id"], job_id=job_id, result=result)
++            logging.getLogger(__name__).info(
++                "Schedule '%s' fired (%s)", entry.get("label"), result)
++            fired.append(entry)
++        return fired
++
++
++def start_scheduler(interval: float = 5.0, stop_event=None):
++    """Start the shared poller; standalone shutdown signals its stop event."""
++    stop_event = stop_event if stop_event is not None else threading.Event()
++
++    def poll():
++        while not stop_event.is_set():
++            try:
++                fire_due_jobs()
++            except Exception as exc:
++                logging.getLogger(__name__).warning("Scheduler iteration failed: %s", exc)
++            stop_event.wait(max(1.0, interval))
++
++    thread = threading.Thread(target=poll, name="mesh-scheduler", daemon=True)
++    thread.start()
++    return thread
+diff --git a/core/server.py b/core/server.py
+index 8a73c61..cc63c53 100644
+--- a/core/server.py
++++ b/core/server.py
+@@ -68,6 +68,7 @@ except Exception as _vitals_import_error:  # pragma: no cover
+ from core import control  # noqa: E402
+ from core import landing  # noqa: E402
+ from core import mcp_tools  # noqa: E402
++from core import schedule as schedule_module  # noqa: E402
+ 
+ # Public file shares (core/web_share.py) are optional: a checkout from before the
+ # share surface existed still runs every other tool. The standalone server is the
+@@ -2640,12 +2641,16 @@ def run_standalone_server(
+         host,
+         port,
+     )
++    scheduler_stop = threading.Event()
++    scheduler_thread = schedule_module.start_scheduler(stop_event=scheduler_stop)
+     control.set_standalone_online(True)
+     try:
+         httpd.serve_forever()
+     except KeyboardInterrupt:  # pragma: no cover - interactive shutdown
+         logger.info("Standalone server stopped.")
+     finally:
++        scheduler_stop.set()
++        scheduler_thread.join(timeout=2.0)
+         control.set_standalone_online(False)
+         if tunnel_proc is not None:
+             try:
+diff --git a/tests/test_schedule.py b/tests/test_schedule.py
+index c72d1f9..524dbd0 100644
+--- a/tests/test_schedule.py
++++ b/tests/test_schedule.py
+@@ -205,3 +205,49 @@ def test_a_refused_scheduled_command_is_recorded_not_raised(monkeypatch):
+     pending = schedule.pendings()
+     assert pending[0]["job_id"] == ""
+     assert "read-only" in pending[0]["result"]
++
++
++def test_fire_due_jobs_isolates_exception_and_marks_done(monkeypatch):
++    def _boom(name, args):
++        raise RuntimeError("simulated dispatch failure")
++
++    monkeypatch.setattr(mcp_tools, "call_tool", _boom)
++    entry = schedule.add("failing-job", command="echo boom", after_sec=0.05)
++    time.sleep(0.12)
++
++    fired = schedule.fire_due_jobs()
++    assert [item["id"] for item in fired] == [entry["id"]]
++    assert schedule.due() == []
++    pending = schedule.pendings()
++    assert pending[0]["schedule_id"] == entry["id"]
++    assert "simulated dispatch failure" in pending[0]["result"]
++
++
++def test_schedule_concurrent_add_and_mark_fired_no_lost_updates():
++    import threading
++
++    errors = []
++    entries = []
++    lock = threading.Lock()
++
++    def _worker(idx: int) -> None:
++        try:
++            for j in range(5):
++                item = schedule.add(f"w-{idx}-{j}", after_sec=0.01)
++                with lock:
++                    entries.append(item["id"])
++                time.sleep(0.02)
++                schedule.mark_fired(item["id"], result="ok")
++        except Exception as exc:
++            errors.append(exc)
++
++    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join(timeout=15)
++
++    assert not errors, errors
++    items = schedule.list_all()["items"]
++    assert len(items) == 20
++    assert all(it["status"] == "done" for it in items)

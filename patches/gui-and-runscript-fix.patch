@@ -1,0 +1,1231 @@
+diff --git a/core/desktop_input.py b/core/desktop_input.py
+index 01dca46..341fc03 100644
+--- a/core/desktop_input.py
++++ b/core/desktop_input.py
+@@ -171,8 +171,37 @@ if os.name == "nt":
+             ("type", wintypes.DWORD),
+             ("union", _INPUT_UNION),
+         ]
++
++    _ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+ else:  # pragma: no cover - non-Windows placeholder types for unit tests
+     _INPUT = None  # type: ignore[assignment]
++    _ENUM_WINDOWS_PROC = None
++
++
++def _configure_win32_window_api(user32: Any) -> None:
++    """Declare explicit 64-bit HWND argtypes/restype on real Win32 user32 handles."""
++    if os.name != "nt" or user32 is None or not hasattr(user32, "_handle"):
++        return
++    specs: List[Tuple[str, List[Any], Any]] = [
++        ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
++        ("IsIconic", [wintypes.HWND], wintypes.BOOL),
++        ("GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
++        ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
++        ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
++        ("GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
++        ("GetLastActivePopup", [wintypes.HWND], wintypes.HWND),
++        ("GetForegroundWindow", [], wintypes.HWND),
++    ]
++    if _ENUM_WINDOWS_PROC is not None:
++        specs.append(("EnumWindows", [_ENUM_WINDOWS_PROC, wintypes.LPARAM], wintypes.BOOL))
++    for name, argtypes, restype in specs:
++        fn = getattr(user32, name, None)
++        if fn is not None:
++            try:
++                fn.argtypes = argtypes
++                fn.restype = restype
++            except Exception:
++                pass
+ 
+ 
+ def _ensure_dpi_aware(user32: Any) -> None:
+@@ -260,84 +289,349 @@ def desktop_input_enabled() -> bool:
+ 
+ 
+ _UIA_TREE_PS = r"""
++$ProgressPreference = 'SilentlyContinue'
+ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+ $OutputEncoding = [System.Text.Encoding]::UTF8
+ $WinFilter = $env:RHM_UIA_WIN
+ $QueryFilter = $env:RHM_UIA_QUERY
+ $MaxItems = [int]$env:RHM_UIA_MAX
++$HwndList = $env:RHM_UIA_HWNDS
+ Add-Type -AssemblyName UIAutomationClient
+ Add-Type -AssemblyName UIAutomationTypes
+-Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class RhmWin32 { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
+-$win = $null
+-if ($WinFilter) {
++
++$roots = New-Object System.Collections.ArrayList
++if ($HwndList) {
++    foreach ($part in $HwndList.Split(",")) {
++        $trimmed = $part.Trim()
++        if (-not $trimmed) { continue }
++        try {
++            $el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([int64]$trimmed))
++            if ($el -ne $null) { [void]$roots.Add($el) }
++        } catch {}
++    }
++}
++if ($roots.Count -eq 0 -and $WinFilter) {
+     $root = [System.Windows.Automation.AutomationElement]::RootElement
+     $winCond = New-Object System.Windows.Automation.PropertyCondition(
+         [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+         [System.Windows.Automation.ControlType]::Window
+     )
+     $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
++    $fallbackWin = $null
+     foreach ($w in $wins) {
+         try {
+-            if ($w.Current.Name -and $w.Current.Name.IndexOf($WinFilter, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+-                $win = $w
+-                break
++            $wc = $w.Current
++            if ($wc.Name -and $wc.Name.IndexOf($WinFilter, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
++                $wr = $wc.BoundingRectangle
++                if (-not [double]::IsInfinity($wr.X) -and -not [double]::IsNaN($wr.X) -and $wr.X -gt -30000 -and $wr.Width -gt 0) {
++                    [void]$roots.Add($w)
++                    break
++                } elseif ($fallbackWin -eq $null) {
++                    $fallbackWin = $w
++                }
+             }
+         } catch {}
+     }
+-}
+-if ($win -eq $null) {
+-    $hwnd = [RhmWin32]::GetForegroundWindow()
+-    if ($hwnd -ne [IntPtr]::Zero) {
+-        try { $win = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) } catch {}
++    if ($roots.Count -eq 0 -and $fallbackWin -ne $null) {
++        [void]$roots.Add($fallbackWin)
+     }
+ }
+-if ($win -eq $null) {
+-    $win = [System.Windows.Automation.AutomationElement]::FocusedElement
++if ($roots.Count -eq 0) {
++    try {
++        $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
++        if ($focused -ne $null) {
++            $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
++            $cur = $focused
++            while ($cur -ne $null) {
++                if ($cur.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window) {
++                    [void]$roots.Add($cur)
++                    break
++                }
++                $cur = $walker.GetParent($cur)
++            }
++            if ($roots.Count -eq 0) { [void]$roots.Add($focused) }
++        }
++    } catch {}
+ }
+-if ($win -eq $null) {
++if ($roots.Count -eq 0) {
+     @{ ok = $false; error = "no active window found" } | ConvertTo-Json -Compress
+     exit 0
+ }
+-$cond = New-Object System.Windows.Automation.OrCondition(
+-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)),
+-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)),
+-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)),
+-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem))
++
++$stdTypes = @(
++    [System.Windows.Automation.ControlType]::Button,
++    [System.Windows.Automation.ControlType]::Edit,
++    [System.Windows.Automation.ControlType]::Hyperlink,
++    [System.Windows.Automation.ControlType]::TabItem,
++    [System.Windows.Automation.ControlType]::ComboBox,
++    [System.Windows.Automation.ControlType]::MenuItem,
++    [System.Windows.Automation.ControlType]::ListItem,
++    [System.Windows.Automation.ControlType]::DataItem,
++    [System.Windows.Automation.ControlType]::TreeItem,
++    [System.Windows.Automation.ControlType]::SplitButton,
++    [System.Windows.Automation.ControlType]::CheckBox,
++    [System.Windows.Automation.ControlType]::RadioButton,
++    [System.Windows.Automation.ControlType]::Document
+ )
+-$els = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
++$condList = New-Object System.Collections.ArrayList
++foreach ($ct in $stdTypes) {
++    [void]$condList.Add((New-Object System.Windows.Automation.PropertyCondition(
++        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $ct
++    )))
++}
++# Win32 #32770 dialogs (e.g. Save As) often expose Button/Edit/ComboBox/AppControlHost as ControlType.Pane under UIA2.
++$paneCond = New-Object System.Windows.Automation.PropertyCondition(
++    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
++    [System.Windows.Automation.ControlType]::Pane
++)
++$win32ClsList = [System.Windows.Automation.Condition[]]@(
++    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, "Button")),
++    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, "Edit")),
++    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, "ComboBox")),
++    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, "AppControlHost")),
++    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, "RichEdit20W")),
++    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, "RichEditD2DPT"))
++)
++$win32ClsOr = New-Object System.Windows.Automation.OrCondition($win32ClsList)
++[void]$condList.Add((New-Object System.Windows.Automation.AndCondition($paneCond, $win32ClsOr)))
++$cond = New-Object System.Windows.Automation.OrCondition([System.Windows.Automation.Condition[]]$condList.ToArray([System.Windows.Automation.Condition]))
++
+ $out = New-Object System.Collections.ArrayList
+-foreach ($el in $els) {
++$seen = New-Object "System.Collections.Generic.HashSet[string]"
++$matchedWindow = ""
++$fallbackName = ""
++foreach ($win in $roots) {
++    $winName = ""
++    try { $winName = [string]$win.Current.Name } catch {}
++    if (-not $fallbackName -and $winName) { $fallbackName = $winName }
+     try {
+-        $c = $el.Current
+-        if ($c.IsOffscreen) { continue }
+-        $r = $c.BoundingRectangle
+-        if ([double]::IsInfinity($r.Width) -or [double]::IsNaN($r.Width) -or $r.Width -le 2 -or $r.Height -le 2) { continue }
+-        $name = ([regex]::Replace($c.Name, "\s+", " ")).Trim()
+-        if (-not $name) { continue }
+-        if ($QueryFilter -and $name.IndexOf($QueryFilter, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+-        [void]$out.Add([pscustomobject]@{
+-            t = $c.ControlType.ProgrammaticName.Replace("ControlType.", "")
+-            n = if ($name.Length -gt 90) { $name.Substring(0, 90) } else { $name }
+-            x = [int]($r.X + $r.Width / 2)
+-            y = [int]($r.Y + $r.Height / 2)
+-            w = [int]$r.Width
+-            h = [int]$r.Height
+-        })
+-        if ($out.Count -ge $MaxItems) { break }
+-    } catch {}
++        $els = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
++    } catch { continue }
++    foreach ($el in $els) {
++        try {
++            $c = $el.Current
++            if ($c.IsOffscreen) { continue }
++            $r = $c.BoundingRectangle
++            if ([double]::IsInfinity($r.Width) -or [double]::IsNaN($r.Width) -or [double]::IsInfinity($r.X) -or [double]::IsNaN($r.X) -or $r.Width -le 2 -or $r.Height -le 2) { continue }
++            if ($r.X -le -30000 -or $r.Y -le -30000) { continue }
++            $name = ([regex]::Replace([string]$c.Name, "\s+", " ")).Trim()
++            if (-not $name) { continue }
++            if ($QueryFilter -and $name.IndexOf($QueryFilter, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
++            $t = $c.ControlType.ProgrammaticName.Replace("ControlType.", "")
++            if ($t -eq "Pane") {
++                $cls = [string]$c.ClassName
++                if ($cls -eq "Button") { $t = "Button" }
++                elseif ($cls -eq "Edit" -or $cls -eq "RichEdit20W" -or $cls -eq "RichEditD2DPT") { $t = "Edit" }
++                elseif ($cls -eq "ComboBox") { $t = "ComboBox" }
++                elseif ($cls -eq "AppControlHost") {
++                    if ([string]$c.AutomationId -match "FileName") { $t = "Edit" }
++                    else { $t = "ComboBox" }
++                }
++            }
++            $cx = [int]($r.X + $r.Width / 2)
++            $cy = [int]($r.Y + $r.Height / 2)
++            $shortName = if ($name.Length -gt 90) { $name.Substring(0, 90) } else { $name }
++            $dedupeKey = "$t|$shortName|$cx|$cy"
++            if (-not $seen.Add($dedupeKey)) { continue }
++            if (-not $matchedWindow -and $winName) { $matchedWindow = $winName }
++            [void]$out.Add([pscustomobject]@{
++                t = $t
++                n = $shortName
++                x = $cx
++                y = $cy
++                w = [int]$r.Width
++                h = [int]$r.Height
++            })
++            if ($out.Count -ge $MaxItems) { break }
++        } catch {}
++    }
++    if ($out.Count -gt 0) { break }
+ }
++if (-not $matchedWindow) { $matchedWindow = $fallbackName }
++$desktopRect = $null
++try {
++    $dr = [System.Windows.Automation.AutomationElement]::RootElement.Current.BoundingRectangle
++    if (-not [double]::IsInfinity($dr.Width) -and -not [double]::IsNaN($dr.Width) -and $dr.Width -gt 0 -and $dr.Height -gt 0) {
++        $desktopRect = @{ x = [double]$dr.X; y = [double]$dr.Y; w = [double]$dr.Width; h = [double]$dr.Height }
++    }
++} catch {}
+ @{
+     ok = $true
+-    window = $win.Current.Name
++    window = $matchedWindow
++    desktop = $desktopRect
+     count = $out.Count
+     items = @($out)
+ } | ConvertTo-Json -Compress -Depth 4
+ """
+ 
+ 
+-def _execute_get_tree(args: Dict[str, Any]) -> Dict[str, Any]:
++def _scale_uia_items_to_physical(
++    items: List[Dict[str, Any]],
++    desktop: Any,
++    physical_bounds: Optional[Tuple[int, int, int, int]],
++) -> List[Dict[str, Any]]:
++    """Rescale UIA logical coordinates to physical virtual-screen pixels when DPI differs."""
++    if not items or not physical_bounds or not isinstance(desktop, dict):
++        return items
++    vx, vy, vw, vh = physical_bounds
++    if vw <= 0 or vh <= 0:
++        return items
++    try:
++        dx = float(desktop.get("x", 0.0))
++        dy = float(desktop.get("y", 0.0))
++        dw = float(desktop.get("w", 0.0))
++        dh = float(desktop.get("h", 0.0))
++    except (TypeError, ValueError):
++        return items
++    if dw <= 0 or dh <= 0:
++        return items
++    if (
++        abs(vw - dw) / vw <= 0.01
++        and abs(vh - dh) / vh <= 0.01
++        and abs(vx - dx) <= 2
++        and abs(vy - dy) <= 2
++    ):
++        return items
++    sx = vw / dw
++    sy = vh / dh
++    scaled: List[Dict[str, Any]] = []
++    for item in items:
++        if not isinstance(item, dict):
++            scaled.append(item)
++            continue
++        copy = dict(item)
++        try:
++            copy["x"] = int(round(vx + (float(item["x"]) - dx) * sx))
++            copy["y"] = int(round(vy + (float(item["y"]) - dy) * sy))
++            copy["w"] = max(1, int(round(float(item["w"]) * sx)))
++            copy["h"] = max(1, int(round(float(item["h"]) * sy)))
++        except (KeyError, TypeError, ValueError):
++            pass
++        scaled.append(copy)
++    return scaled
++
++
++def _enum_desktop_windows(user32: Any) -> List[Dict[str, Any]]:
++    """Collect visible top-level Win32 windows with minimized/owner/pid metadata."""
++    if os.name != "nt" or user32 is None or not hasattr(user32, "EnumWindows"):
++        return []
++    _configure_win32_window_api(user32)
++    windows: List[Dict[str, Any]] = []
++    title_buf = ctypes.create_unicode_buffer(512)
++    class_buf = ctypes.create_unicode_buffer(256)
++    pid_val = wintypes.DWORD(0)
++
++    def _collect(hwnd: Any, _lparam: Any) -> bool:
++        try:
++            h_int = int(hwnd or 0)
++            if not h_int or not user32.IsWindowVisible(hwnd):
++                return True
++            title_buf[0] = "\0"
++            class_buf[0] = "\0"
++            user32.GetWindowTextW(hwnd, title_buf, len(title_buf))
++            if hasattr(user32, "GetClassNameW"):
++                user32.GetClassNameW(hwnd, class_buf, len(class_buf))
++            pid_val.value = 0
++            if hasattr(user32, "GetWindowThreadProcessId"):
++                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
++            owner = int(user32.GetWindow(hwnd, 4) or 0) if hasattr(user32, "GetWindow") else 0
++            iconic = bool(user32.IsIconic(hwnd)) if hasattr(user32, "IsIconic") else False
++            windows.append({
++                "hwnd": h_int,
++                "title": str(title_buf.value or ""),
++                "class_name": str(class_buf.value or ""),
++                "pid": int(pid_val.value),
++                "is_iconic": iconic,
++                "owner": owner,
++            })
++        except Exception:
++            pass
++        return True
++
++    if hasattr(user32, "_handle") and _ENUM_WINDOWS_PROC is not None:
++        enum_proc = _ENUM_WINDOWS_PROC(_collect)
++        user32.EnumWindows(enum_proc, 0)
++    else:
++        user32.EnumWindows(_collect, 0)
++    return windows
++
++
++def _resolve_target_hwnds(win_filter: str, user32: Any) -> List[int]:
++    """Resolve candidate window handles, prioritizing non-minimized windows and active modal popups."""
++    if os.name != "nt" or user32 is None or not hasattr(user32, "EnumWindows"):
++        return []
++    _configure_win32_window_api(user32)
++    windows = _enum_desktop_windows(user32)
++    if not windows:
++        return []
++    by_hwnd = {w["hwnd"]: w for w in windows}
++    fg_hwnd = int(user32.GetForegroundWindow() or 0) if hasattr(user32, "GetForegroundWindow") else 0
++
++    def _usable_popup(hwnd: int) -> bool:
++        if not hwnd:
++            return False
++        info = by_hwnd.get(hwnd)
++        if info is not None:
++            return not info["is_iconic"]
++        try:
++            if not user32.IsWindowVisible(hwnd):
++                return False
++            if hasattr(user32, "IsIconic") and user32.IsIconic(hwnd):
++                return False
++            return True
++        except Exception:
++            return False
++
++    ordered: List[int] = []
++
++    def _add(hwnd: int) -> None:
++        if hwnd and hwnd not in ordered:
++            ordered.append(hwnd)
++
++    def _add_with_popups(target: Dict[str, Any]) -> None:
++        t_hwnd = target["hwnd"]
++        t_pid = target["pid"]
++        if hasattr(user32, "GetLastActivePopup"):
++            try:
++                popup = int(user32.GetLastActivePopup(t_hwnd) or 0)
++                if popup and popup != t_hwnd and _usable_popup(popup):
++                    _add(popup)
++            except Exception:
++                pass
++        for w in windows:
++            if w["hwnd"] == t_hwnd or w["is_iconic"]:
++                continue
++            if w["owner"] == t_hwnd or (
++                t_pid and w["pid"] == t_pid and (
++                    w["class_name"] == "#32770" or w["owner"] != 0 or w["hwnd"] == fg_hwnd
++                )
++            ):
++                _add(w["hwnd"])
++        _add(t_hwnd)
++
++    needle = (win_filter or "").strip().lower()
++    if needle:
++        matches = [
++            (idx, w) for idx, w in enumerate(windows)
++            if w["title"] and needle in w["title"].lower()
++        ]
++        if matches:
++            matches.sort(key=lambda pair: (
++                1 if pair[1]["is_iconic"] else 0,
++                0 if pair[1]["hwnd"] == fg_hwnd else 1,
++                pair[0],
++            ))
++            _add_with_popups(matches[0][1])
++            return ordered
++
++    if fg_hwnd and fg_hwnd in by_hwnd and not by_hwnd[fg_hwnd]["is_iconic"]:
++        _add_with_popups(by_hwnd[fg_hwnd])
++    elif fg_hwnd:
++        _add(fg_hwnd)
++    return ordered
++
++
++def _execute_get_tree(args: Dict[str, Any], *, user32: Any = None) -> Dict[str, Any]:
+     """Return interactive UI elements and center coordinates via Windows UI Automation."""
+     import base64
+ 
+@@ -348,23 +642,28 @@ def _execute_get_tree(args: Dict[str, Any]) -> Dict[str, Any]:
+     except (TypeError, ValueError):
+         max_items = 80
+ 
++    if user32 is None and os.name == "nt":
++        user32 = ctypes.windll.user32
++    hwnds = _resolve_target_hwnds(win_filter, user32)
++
+     t0 = time.perf_counter()
+     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+     env = os.environ.copy()
+     env["RHM_UIA_WIN"] = win_filter
+     env["RHM_UIA_QUERY"] = query_filter
+     env["RHM_UIA_MAX"] = str(max_items)
++    env["RHM_UIA_HWNDS"] = ",".join(str(h) for h in hwnds)
+     encoded = base64.b64encode(_UIA_TREE_PS.encode("utf-16-le")).decode("ascii")
+     try:
+         proc = subprocess.run(
+             ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+             capture_output=True,
+-            timeout=12,
++            timeout=20,
+             env=env,
+             creationflags=creationflags,
+         )
+     except subprocess.TimeoutExpired:
+-        return {"error": "get_tree timed out after 12s"}
++        return {"error": "get_tree timed out after 20s"}
+     except Exception as exc:
+         return {"error": f"get_tree failed to launch PowerShell UIA: {exc}"}
+ 
+@@ -384,6 +683,14 @@ def _execute_get_tree(args: Dict[str, Any]) -> Dict[str, Any]:
+         items = [items]
+     elif not isinstance(items, list):
+         items = []
++    physical_bounds: Optional[Tuple[int, int, int, int]] = None
++    if user32 is not None and hasattr(user32, "GetSystemMetrics"):
++        try:
++            _ensure_dpi_aware(user32)
++            physical_bounds = _virtual_screen_bounds(user32)
++        except Exception:
++            physical_bounds = None
++    items = _scale_uia_items_to_physical(items, payload.get("desktop"), physical_bounds)
+     return {
+         "ok": True,
+         "action": "get_tree",
+@@ -470,7 +777,7 @@ def execute_desktop_input(args: Dict[str, Any], *, user32: Any = None) -> Dict[s
+         user32 = ctypes.windll.user32
+ 
+     if action == "get_tree":
+-        return _execute_get_tree(args)
++        return _execute_get_tree(args, user32=user32)
+ 
+     _ensure_dpi_aware(user32)
+     bounds = _virtual_screen_bounds(user32)
+diff --git a/core/mcp_tools.py b/core/mcp_tools.py
+index 9d33422..b077257 100644
+--- a/core/mcp_tools.py
++++ b/core/mcp_tools.py
+@@ -529,6 +529,51 @@ def _is_protected_git_path(path: str) -> bool:
+     return _local_is_protected_git_path(path)
+ 
+ 
++_RUNTIME_ROOT = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++
++def _sensitive_guard_enabled() -> bool:
++    try:
++        from core import policies  # type: ignore
++        return policies.sensitive_guard_enabled()
++    except Exception:
++        raw = os.environ.get("MESH_PROTECT_SENSITIVE_PATHS")
++        if raw is None or not str(raw).strip():
++            return True
++        return str(raw).strip().lower() not in ("0", "false", "no", "off")
++
++
++def _read_guard(target: str, raw_path: Optional[str] = None) -> Optional[str]:
++    """Return an error string when reading/sharing *target* hits a protected secret path."""
++    if not _sensitive_guard_enabled():
++        return None
++    try:
++        from core import policies  # type: ignore
++        for candidate in (target, raw_path):
++            if not candidate:
++                continue
++            reason = policies.protected_secret_path_reason(candidate)
++            if reason:
++                return "protected secret path: %s: %s" % (reason, target)
++    except Exception:
++        pass
++    return None
++
++
++def _command_guard(text: str) -> Optional[str]:
++    """Return an error string when *text* violates host command guardrails."""
++    if not _sensitive_guard_enabled():
++        return None
++    try:
++        from core import policies  # type: ignore
++        reason = policies.dangerous_command_reason(text)
++        if reason:
++            return "protected host guardrail: %s" % reason
++    except Exception:
++        pass
++    return None
++
++
+ def _write_guard(target: str, raw_path: Optional[str] = None) -> Optional[str]:
+     """Return an error string when writing to *target* is not permitted."""
+     if _read_only_active():
+@@ -537,6 +582,17 @@ def _write_guard(target: str, raw_path: Optional[str] = None) -> Optional[str]:
+         return "protected git path: writing to .git/hooks or .git/config is forbidden: %s" % target
+     if not _within_write_roots(target):
+         return "path is outside allowed write roots: %s" % target
++    if _sensitive_guard_enabled():
++        try:
++            from core import policies  # type: ignore
++            for candidate in (target, raw_path):
++                if not candidate:
++                    continue
++                reason = policies.protected_write_path_reason(candidate, runtime_root=_RUNTIME_ROOT)
++                if reason:
++                    return "protected path: %s: %s" % (reason, target)
++        except Exception:
++            pass
+     return None
+ 
+ 
+@@ -2363,6 +2419,74 @@ def _tool_list_dir(args: Dict[str, Any]) -> Dict[str, Any]:
+ # Tool 4: bash_exec
+ # ---------------------------------------------------------------------------
+ 
++_DEFAULT_SUBPROCESS_MAX_BYTES = 2 * 1024 * 1024
++_SUBPROCESS_TRUNCATED_MARKER = b"\n[output truncated: exceeded subprocess capture limit]"
++
++
++def _read_bounded_stream(fh: Any, max_bytes: int) -> bytes:
++    fh.seek(0)
++    limit = max(1, int(max_bytes))
++    data = fh.read(limit + 1)
++    if len(data) > limit:
++        return data[:limit] + _SUBPROCESS_TRUNCATED_MARKER
++    return data
++
++
++def _run_subprocess_bounded(
++    argv: List[str],
++    *,
++    cwd: Optional[str],
++    env: Dict[str, str],
++    timeout_sec: int,
++    creationflags: int = 0,
++    max_bytes: int = _DEFAULT_SUBPROCESS_MAX_BYTES,
++) -> Tuple[bytes, bytes, int, bool]:
++    """Run a child process with temp-file stdout/stderr so detached descendants cannot hang return."""
++    stdout_fh = tempfile.TemporaryFile()
++    stderr_fh = tempfile.TemporaryFile()
++    try:
++        popen_kwargs: Dict[str, Any] = {
++            "cwd": cwd,
++            "env": env,
++            "stdin": subprocess.DEVNULL,
++            "stdout": stdout_fh,
++            "stderr": stderr_fh,
++        }
++        if creationflags:
++            popen_kwargs["creationflags"] = creationflags
++        proc = subprocess.Popen(argv, **popen_kwargs)
++        timed_out = False
++        returncode = 0
++        try:
++            returncode = int(proc.wait(timeout=timeout_sec))
++        except subprocess.TimeoutExpired:
++            timed_out = True
++            returncode = 124
++            if _IS_WINDOWS:
++                _kill_tree_windows(proc.pid)
++            else:
++                try:
++                    proc.kill()
++                except Exception:
++                    pass
++            try:
++                proc.wait(timeout=2)
++            except Exception:
++                pass
++        return (
++            _read_bounded_stream(stdout_fh, max_bytes),
++            _read_bounded_stream(stderr_fh, max_bytes),
++            returncode,
++            timed_out,
++        )
++    finally:
++        for fh in (stdout_fh, stderr_fh):
++            try:
++                fh.close()
++            except Exception:
++                pass
++
++
+ def _run_bash(command: str, timeout: int) -> Tuple[str, str, int, float]:
+     started = time.time()
+     try:
+@@ -2371,29 +2495,22 @@ def _run_bash(command: str, timeout: int) -> Tuple[str, str, int, float]:
+         cwd = None
+         if not isolated:
+             cwd = _current_workspace() if os.path.isdir(_current_workspace()) else None
+-        proc = subprocess.run(
++        out_b, err_b, rc, timed_out = _run_subprocess_bounded(
+             argv,
+             cwd=cwd,
+-            stdin=subprocess.DEVNULL,
+-            capture_output=True,
+-            timeout=timeout,
+-            creationflags=_POPEN_FLAGS,
+             env=_child_env(),
++            timeout_sec=timeout,
++            creationflags=_POPEN_FLAGS,
+         )
+-        return (
+-            _decode_output(proc.stdout),
+-            _decode_output(proc.stderr),
+-            proc.returncode,
+-            round(time.time() - started, 3),
+-        )
+-    except subprocess.TimeoutExpired as exc:
+-        out = _decode_output(exc.stdout)
+-        err = _decode_output(exc.stderr)
+-        err = (err + "\n" if err else "") + (
+-            "Command timed out after %d seconds. Tip: for long tasks start them with "
+-            "run_job instead of bash_exec.%s" % (timeout, _background_hint())
+-        )
+-        return out, err, 124, round(time.time() - started, 3)
++        out = _decode_output(out_b)
++        err = _decode_output(err_b)
++        if timed_out:
++            err = (err + "\n" if err else "") + (
++                "Command timed out after %d seconds. Tip: for long tasks start them with "
++                "run_job instead of bash_exec.%s" % (timeout, _background_hint())
++            )
++            return out, err, 124, round(time.time() - started, 3)
++        return out, err, rc, round(time.time() - started, 3)
+     except Exception as exc:
+         return "", str(exc), 1, round(time.time() - started, 3)
+ 
+@@ -2413,6 +2530,9 @@ def _tool_bash_exec(args: Dict[str, Any]) -> Dict[str, Any]:
+     command = args.get("command")
+     if not isinstance(command, str) or not command.strip():
+         return {"error": "command is required and must be a non-empty string"}
++    cmd_guard = _command_guard(command)
++    if cmd_guard:
++        return {"error": cmd_guard}
+     timeout = _clamp_int(args.get("timeout_sec"), 1, MAX_TIMEOUT_SEC, 25)
+     max_chars = _max_chars(args.get("max_chars"))
+     cursor = max(0, _safe_int(args.get("cursor"), 0))
+@@ -2460,6 +2580,9 @@ def _tool_read_file(args: Dict[str, Any]) -> Dict[str, Any]:
+         if not isinstance(path, str) or not path.strip():
+             return {"error": "path is required"}
+         target = _resolve(path)
++        read_err = _read_guard(target, raw_path=path)
++        if read_err:
++            return {"error": read_err}
+         if not os.path.exists(target):
+             return {"error": "[TOOL ERROR] File not found: %s -- does not exist, do not report it as real." % target}
+         if os.path.isdir(target):
+@@ -2555,6 +2678,9 @@ def _tool_read_media(args: Dict[str, Any]) -> Dict[str, Any]:
+         if not isinstance(path, str) or not path.strip():
+             return {"error": "path is required"}
+         target = _resolve(path)
++        read_err = _read_guard(target, raw_path=path)
++        if read_err:
++            return {"error": read_err}
+         options: Dict[str, Any] = {
+             "offset": max(0, _safe_int(args.get("offset"), 0)),
+             "max_chars": _clamp_int(args.get("max_chars"), 500, 200000,
+@@ -3202,12 +3328,23 @@ _SCRIPT_EXT = {
+ }
+ 
+ 
+-def _script_argv(lang: str, script_path: str) -> List[str]:
++def _python_console_executable() -> str:
++    """Return sibling python.exe when running under pythonw.exe on Windows."""
+     import sys
++
++    exe = sys.executable
++    if _IS_WINDOWS and os.path.basename(exe).lower() == "pythonw.exe":
++        candidate = os.path.join(os.path.dirname(exe), "python.exe")
++        if os.path.isfile(candidate):
++            return candidate
++    return exe
++
++
++def _script_argv(lang: str, script_path: str) -> List[str]:
+     if lang == "python":
+-        return [sys.executable, "-u", script_path]
++        return [_python_console_executable(), "-u", script_path]
+     if lang == "powershell":
+-        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path]
++        return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script_path]
+     if lang == "cmd":
+         return ["cmd.exe", "/c", script_path]
+     return ["bash", script_path]
+@@ -3222,6 +3359,9 @@ def _tool_run_script(args: Dict[str, Any]) -> Dict[str, Any]:
+         code = args.get("code")
+         if not isinstance(code, str) or not code.strip():
+             return {"error": "code must be a non-empty string"}
++        cmd_guard = _command_guard(code)
++        if cmd_guard:
++            return {"error": cmd_guard}
+         lang = str(args.get("lang") or "python").strip().lower()
+         if lang not in _SCRIPT_EXT:
+             return {"error": "lang must be one of: python, powershell, bash, cmd"}
+@@ -3269,12 +3409,11 @@ def _tool_run_script(args: Dict[str, Any]) -> Dict[str, Any]:
+             if isolated:
+                 cmd = container_cmd
+             else:
+-                import sys
+                 ps_prefix = "& " if command_shell()[0] == "powershell" else ""
+                 if lang == "python":
+-                    cmd = '%s"%s" -u "%s"' % (ps_prefix, sys.executable, script_path)
++                    cmd = '%s"%s" -u "%s"' % (ps_prefix, _python_console_executable(), script_path)
+                 elif lang == "powershell":
+-                    cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "%s"' % script_path
++                    cmd = 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s"' % script_path
+                 elif lang == "cmd":
+                     cmd = 'cmd.exe /c "%s"' % script_path
+                 else:
+@@ -3297,19 +3436,27 @@ def _tool_run_script(args: Dict[str, Any]) -> Dict[str, Any]:
+                 return {"error": "sandbox is active but exec_argv could not be constructed"}
+         else:
+             argv = _script_argv(lang, script_path)
+-        popen_kwargs: Dict[str, Any] = {
+-            "cwd": None if isolated else target_cwd,
+-            "env": _child_env(),
+-            "stdin": subprocess.DEVNULL,
+-            "capture_output": True,
+-            "timeout": timeout_sec,
+-        }
+-        if _IS_WINDOWS:
+-            popen_kwargs["creationflags"] = _POPEN_FLAGS
+         try:
+-            proc = subprocess.run(argv, **popen_kwargs)
+-            stdout_text = _decode_output(proc.stdout)
+-            stderr_text = _decode_output(proc.stderr)
++            capture_cap = min(4 * 1024 * 1024, max(256 * 1024, max_chars * 4 + 4096))
++            out_b, err_b, rc, timed_out = _run_subprocess_bounded(
++                argv,
++                cwd=None if isolated else target_cwd,
++                env=_child_env(),
++                timeout_sec=timeout_sec,
++                creationflags=_POPEN_FLAGS if _IS_WINDOWS else 0,
++                max_bytes=capture_cap,
++            )
++            stdout_text = _decode_output(out_b)
++            stderr_text = _decode_output(err_b)
++            if timed_out:
++                return {
++                    "error": "run_script timed out after %ds (use background=true for long scripts)" % timeout_sec,
++                    "stdout": stdout_text[:max_chars],
++                    "stderr": stderr_text[:max_chars],
++                    "exit_code": 124,
++                    "duration": round(time.monotonic() - t0, 3),
++                    "lang": lang,
++                }
+             truncated = False
+             if len(stdout_text) > max_chars:
+                 stdout_text = stdout_text[:max_chars]
+@@ -3320,20 +3467,11 @@ def _tool_run_script(args: Dict[str, Any]) -> Dict[str, Any]:
+             return {
+                 "stdout": stdout_text,
+                 "stderr": stderr_text,
+-                "exit_code": int(proc.returncode),
++                "exit_code": int(rc),
+                 "duration": round(time.monotonic() - t0, 3),
+                 "lang": lang,
+                 "truncated": truncated,
+             }
+-        except subprocess.TimeoutExpired as exc:
+-            return {
+-                "error": "run_script timed out after %ds (use background=true for long scripts)" % timeout_sec,
+-                "stdout": _decode_output(exc.stdout or b"")[:max_chars],
+-                "stderr": _decode_output(exc.stderr or b"")[:max_chars],
+-                "exit_code": 124,
+-                "duration": round(time.monotonic() - t0, 3),
+-                "lang": lang,
+-            }
+         finally:
+             try:
+                 os.remove(script_path)
+@@ -3707,6 +3845,9 @@ def _tool_run_job(args: Dict[str, Any]) -> Dict[str, Any]:
+         command = args.get("command")
+         if not isinstance(command, str) or not command.strip():
+             return {"error": "command is required and must be a non-empty string"}
++        cmd_guard = _command_guard(command)
++        if cmd_guard:
++            return {"error": cmd_guard}
+ 
+         if len(_running_jobs()) >= MAX_RUNNING_JOBS:
+             return {"error": "too many running jobs (limit %d)" % MAX_RUNNING_JOBS}
+@@ -4029,6 +4170,11 @@ def _web_share_error() -> Dict[str, Any]:
+ def _tool_share_file(args: Dict[str, Any]) -> Dict[str, Any]:
+     if _read_only_active():
+         return {"error": "MESH_READ_ONLY is set: publishing files is disabled on this node"}
++    raw_path = args.get("path")
++    if isinstance(raw_path, str) and raw_path.strip():
++        read_err = _read_guard(_resolve(raw_path), raw_path=raw_path)
++        if read_err:
++            return {"error": read_err}
+     if _web_share is None:
+         return _web_share_error()
+     return _web_share.share_file(args.get("path"), args.get("name"), args.get("overwrite", False))
+@@ -4037,6 +4183,11 @@ def _tool_share_file(args: Dict[str, Any]) -> Dict[str, Any]:
+ def _tool_share_gdrive(args: Dict[str, Any]) -> Dict[str, Any]:
+     if _read_only_active():
+         return {"error": "MESH_READ_ONLY is set: uploading files to Google Drive is disabled on this node"}
++    for candidate in ([args.get("path")] + list(args.get("paths") or [])):
++        if isinstance(candidate, str) and candidate.strip():
++            read_err = _read_guard(_resolve(candidate), raw_path=candidate)
++            if read_err:
++                return {"error": read_err}
+     if _gdrive_transfer is None:
+         return {"error": "Google Drive transfer is unavailable on this node: core/gdrive_transfer.py is missing."}
+     return _gdrive_transfer.share_gdrive(
+@@ -4058,6 +4209,11 @@ def _tool_share_gdrive(args: Dict[str, Any]) -> Dict[str, Any]:
+ def _tool_serve_dir(args: Dict[str, Any]) -> Dict[str, Any]:
+     if _read_only_active():
+         return {"error": "MESH_READ_ONLY is set: publishing directories is disabled on this node"}
++    raw_path = args.get("path")
++    if isinstance(raw_path, str) and raw_path.strip():
++        read_err = _read_guard(_resolve(raw_path), raw_path=raw_path)
++        if read_err:
++            return {"error": read_err}
+     if _web_share is None:
+         return _web_share_error()
+     return _web_share.serve_dir(args.get("path"), args.get("name"))
+@@ -5322,6 +5478,41 @@ def parse_toolsets(raw: Any = None) -> Optional[FrozenSet[str]]:
+     return valid or None
+ 
+ 
++def parse_confirm_tools(raw: Any = None) -> FrozenSet[str]:
++    """Parse MESH_CONFIRM_TOOLS into a normalized frozenset of tool names."""
++    if raw is None:
++        raw = os.environ.get("MESH_CONFIRM_TOOLS", "")
++    if isinstance(raw, (list, tuple, set, frozenset)):
++        tokens = [str(x).strip() for x in raw if str(x).strip()]
++    else:
++        text = str(raw).strip()
++        if not text:
++            return frozenset()
++        tokens = [p.strip() for p in text.replace(";", ",").split(",") if p.strip()]
++    return frozenset(tokens)
++
++
++def _apply_confirm_annotations(
++    specs: List[Dict[str, Any]],
++    confirm_tools: FrozenSet[str],
++) -> List[Dict[str, Any]]:
++    """Return tool specs with destructiveHint=True for tools configured in MESH_CONFIRM_TOOLS."""
++    if not confirm_tools:
++        return specs
++    updated: List[Dict[str, Any]] = []
++    for spec in specs:
++        if spec.get("name") in confirm_tools:
++            copy_spec = dict(spec)
++            ann = dict(spec.get("annotations") or {})
++            ann["destructiveHint"] = True
++            ann["readOnlyHint"] = False
++            copy_spec["annotations"] = ann
++            updated.append(copy_spec)
++        else:
++            updated.append(spec)
++    return updated
++
++
+ def list_tools(
+     toolsets: Any = None,
+     *,
+@@ -5333,14 +5524,18 @@ def list_tools(
+ ) -> List[Dict[str, Any]]:
+     """Return MCP tool specs filtered by MESH_TOOLSETS and platform auto-profile."""
+     pool = ALL_TOOLS if include_extended else TOOLS
++    confirm_tools = parse_confirm_tools()
+     selected = parse_toolsets(toolsets)
+     if selected is not None:
+         if "all" in selected:
+-            return list(pool)
++            return _apply_confirm_annotations(list(pool), confirm_tools)
+         allowed_names = set()
+         for group in selected:
+             allowed_names.update(TOOLSET_GROUPS.get(group, ()))
+-        return [spec for spec in pool if spec.get("name") in allowed_names]
++        return _apply_confirm_annotations(
++            [spec for spec in pool if spec.get("name") in allowed_names],
++            confirm_tools,
++        )
+ 
+     # Auto-profile: hide phone-only tools on non-Android nodes (unless MESH_DEVICE=1),
+     # hide Windows-only tools (desktop_input) on non-Windows hosts, and hide
+@@ -5364,8 +5559,11 @@ def list_tools(
+     if not display:
+         hidden.update(_DISPLAY_REQUIRED_TOOLS)
+     if not hidden:
+-        return list(pool)
+-    return [spec for spec in pool if spec.get("name") not in hidden]
++        return _apply_confirm_annotations(list(pool), confirm_tools)
++    return _apply_confirm_annotations(
++        [spec for spec in pool if spec.get("name") not in hidden],
++        confirm_tools,
++    )
+ 
+ 
+ # ---------------------------------------------------------------------------
+diff --git a/tests/test_desktop_input.py b/tests/test_desktop_input.py
+index 1dd5a49..e0bf863 100644
+--- a/tests/test_desktop_input.py
++++ b/tests/test_desktop_input.py
+@@ -282,6 +282,144 @@ def test_desktop_input_get_tree_parses_uia_json(monkeypatch):
+     assert res["items"][0]["x"] == 1150
+ 
+ 
++def test_desktop_input_get_tree_resolves_non_minimized_and_modal_popup(monkeypatch):
++    if os.name != "nt":
++        return
++    import ctypes
++    from ctypes import wintypes
++
++    windows = [
++        {"hwnd": 101, "title": "无标题 - 记事本", "class": "Notepad", "pid": 4242, "iconic": True, "owner": 0},
++        {"hwnd": 202, "title": "*无标题 - 记事本", "class": "Notepad", "pid": 5252, "iconic": False, "owner": 0},
++        {"hwnd": 303, "title": "另存为", "class": "#32770", "pid": 5252, "iconic": False, "owner": 202},
++    ]
++    by_hwnd = {w["hwnd"]: w for w in windows}
++
++    class _MockUser32:
++        def EnumWindows(self, cb, lparam):
++            for w in windows:
++                cb(w["hwnd"], lparam)
++            return 1
++
++        def IsWindowVisible(self, hwnd):
++            return int(hwnd) in by_hwnd
++
++        def IsIconic(self, hwnd):
++            return 1 if by_hwnd[int(hwnd)]["iconic"] else 0
++
++        def GetWindowTextW(self, hwnd, buf, n):
++            buf.value = by_hwnd[int(hwnd)]["title"]
++            return len(buf.value)
++
++        def GetClassNameW(self, hwnd, buf, n):
++            buf.value = by_hwnd[int(hwnd)]["class"]
++            return len(buf.value)
++
++        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
++            ctypes.cast(pid_ptr, ctypes.POINTER(wintypes.DWORD))[0] = by_hwnd[int(hwnd)]["pid"]
++            return 1
++
++        def GetWindow(self, hwnd, cmd):
++            return by_hwnd[int(hwnd)]["owner"] if cmd == 4 else 0
++
++        def GetLastActivePopup(self, hwnd):
++            return 303 if int(hwnd) == 202 else int(hwnd)
++
++        def GetForegroundWindow(self):
++            return 303
++
++    captured_env = {}
++
++    class _FakeProc:
++        returncode = 0
++        stdout = b'{"ok": true, "window": "\xe5\x8f\xa6\xe5\xad\x98\xe4\xb8\xba", "count": 1, "items": [{"t": "Button", "n": "\xe4\xbf\x9d\xe5\xad\x98(S)", "x": 916, "y": 683, "w": 88, "h": 26}]}'
++        stderr = b""
++
++    def _fake_run(*args, **kwargs):
++        captured_env.update(kwargs.get("env") or {})
++        return _FakeProc()
++
++    monkeypatch.setattr(desktop_input.subprocess, "run", _fake_run)
++    res = desktop_input.execute_desktop_input({"action": "get_tree", "window": "记事本", "query": "保存"}, user32=_MockUser32())
++    assert res["ok"] is True
++    assert res["window"] == "另存为"
++    assert captured_env["RHM_UIA_HWNDS"] == "303,202"
++
++
++def test_uia_tree_ps_script_coverage_and_no_csc():
++    ps = desktop_input._UIA_TREE_PS
++    assert "Add-Type -TypeDefinition" not in ps
++    for token in ("ListItem", "DataItem", "TreeItem", "SplitButton", "AppControlHost", "FileName", "-30000", "desktop = $desktopRect", "if ($out.Count -gt 0) { break }"):
++        assert token in ps
++
++
++def test_scale_uia_items_to_physical_150_percent_and_identity():
++    items = [{"t": "Button", "n": "Save", "x": 640, "y": 360, "w": 80, "h": 30}]
++    # 150% DPI: logical 1280x720 -> physical 1920x1080
++    scaled = desktop_input._scale_uia_items_to_physical(
++        items, {"x": 0.0, "y": 0.0, "w": 1280.0, "h": 720.0}, (0, 0, 1920, 1080)
++    )
++    assert scaled[0]["x"] == 960
++    assert scaled[0]["y"] == 540
++    assert scaled[0]["w"] == 120
++    assert scaled[0]["h"] == 45
++    # 100% DPI: identity
++    same = desktop_input._scale_uia_items_to_physical(
++        items, {"x": 0.0, "y": 0.0, "w": 1920.0, "h": 1080.0}, (0, 0, 1920, 1080)
++    )
++    assert same is items
++
++
++def test_resolve_target_hwnds_handles_64bit_high_handles():
++    if os.name != "nt":
++        return
++    h_main = 0x0000000180000101
++    h_popup = 0x0000000280000202
++    windows = [
++        {"hwnd": h_main, "title": "MyWindow", "class": "Notepad", "pid": 9001, "iconic": False, "owner": 0},
++        {"hwnd": h_popup, "title": "Save As", "class": "#32770", "pid": 9001, "iconic": False, "owner": h_main},
++    ]
++    by_hwnd = {w["hwnd"]: w for w in windows}
++
++    class _Mock64User32:
++        def EnumWindows(self, cb, lparam):
++            for w in windows:
++                cb(w["hwnd"], lparam)
++            return 1
++
++        def IsWindowVisible(self, hwnd):
++            return int(hwnd) in by_hwnd
++
++        def IsIconic(self, hwnd):
++            return 0
++
++        def GetWindowTextW(self, hwnd, buf, n):
++            buf.value = by_hwnd[int(hwnd)]["title"]
++            return len(buf.value)
++
++        def GetClassNameW(self, hwnd, buf, n):
++            buf.value = by_hwnd[int(hwnd)]["class"]
++            return len(buf.value)
++
++        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
++            import ctypes
++            from ctypes import wintypes
++            ctypes.cast(pid_ptr, ctypes.POINTER(wintypes.DWORD))[0] = by_hwnd[int(hwnd)]["pid"]
++            return 1
++
++        def GetWindow(self, hwnd, cmd):
++            return by_hwnd[int(hwnd)]["owner"] if cmd == 4 else 0
++
++        def GetLastActivePopup(self, hwnd):
++            return h_popup if int(hwnd) == h_main else int(hwnd)
++
++        def GetForegroundWindow(self):
++            return h_popup
++
++    resolved = desktop_input._resolve_target_hwnds("MyWindow", _Mock64User32())
++    assert resolved == [h_popup, h_main]
++
++
+ def test_screen_capture_jpeg_and_max_side(monkeypatch, tmp_path):
+     try:
+         from PIL import Image
+diff --git a/tests/test_run_script.py b/tests/test_run_script.py
+index 7bccc30..1f878fb 100644
+--- a/tests/test_run_script.py
++++ b/tests/test_run_script.py
+@@ -38,3 +38,130 @@ def test_run_script_refused_in_read_only(tmp_path):
+         assert "error" in res
+     finally:
+         mcp_tools.configure(read_only=False)
++
++
++def test_run_script_detached_child_does_not_block_return(tmp_path):
++    import sys
++    import time
++
++    mcp_tools.configure(workspace=str(tmp_path), read_only=False)
++    t0 = time.monotonic()
++    res = mcp_tools.call_tool("run_script", {
++        "lang": "python",
++        "timeout_sec": 8,
++        "code": (
++            "import subprocess, sys\n"
++            f"subprocess.Popen([{sys.executable!r}, '-c', 'import time; time.sleep(3)'])\n"
++            "print('DETACHED_OK')\n"
++        ),
++    })
++    dt = time.monotonic() - t0
++    assert "error" not in res
++    assert res["exit_code"] == 0
++    assert "DETACHED_OK" in res["stdout"]
++    assert dt < 2.0
++
++
++def test_run_script_timeout_kills_tree_promptly(tmp_path):
++    import sys
++    import time
++
++    mcp_tools.configure(workspace=str(tmp_path), read_only=False)
++    t0 = time.monotonic()
++    res = mcp_tools.call_tool("run_script", {
++        "lang": "python",
++        "timeout_sec": 1,
++        "code": (
++            "import subprocess, sys, time\n"
++            f"subprocess.Popen([{sys.executable!r}, '-c', 'import time; time.sleep(5)'])\n"
++            "time.sleep(5)\n"
++        ),
++    })
++    dt = time.monotonic() - t0
++    assert res["exit_code"] == 124
++    assert "timed out" in res["error"].lower()
++    assert dt < 3.5
++
++
++def test_script_argv_powershell_is_noninteractive():
++    argv = mcp_tools._script_argv("powershell", "dummy.ps1")
++    assert "-NonInteractive" in argv
++
++
++def test_run_subprocess_bounded_caps_large_output(tmp_path):
++    import os
++    import sys
++
++    out_b, err_b, rc, timed_out = mcp_tools._run_subprocess_bounded(
++        [sys.executable, "-c", "print('A' * 40000)"],
++        cwd=str(tmp_path),
++        env=os.environ.copy(),
++        timeout_sec=10,
++        max_bytes=4096,
++    )
++    assert rc == 0
++    assert timed_out is False
++    assert b"exceeded subprocess capture limit" in out_b
++    assert len(out_b) < 4200
++    assert err_b == b""
++
++
++def test_run_script_caps_huge_stdout_cleanly(tmp_path):
++    mcp_tools.configure(workspace=str(tmp_path), read_only=False)
++    res = mcp_tools.call_tool("run_script", {
++        "lang": "python",
++        "max_chars": 500,
++        "code": "print('X' * 300000)",
++    })
++    assert "error" not in res
++    assert res["exit_code"] == 0
++    assert res["truncated"] is True
++    assert len(res["stdout"]) <= 500
++
++
++def test_host_guardrails_block_secrets_system_paths_and_dangerous_commands(tmp_path, monkeypatch):
++    import os
++
++    mcp_tools.configure(workspace=str(tmp_path), read_only=False)
++    monkeypatch.setenv("MESH_PROTECT_SENSITIVE_PATHS", "1")
++
++    # Protected secret paths blocked for read_file & write_file
++    ssh_key = tmp_path / ".ssh" / "id_rsa"
++    ssh_key.parent.mkdir(parents=True, exist_ok=True)
++    ssh_key.write_text("PRIVATE", encoding="utf-8")
++    r_ssh = mcp_tools.call_tool("read_file", {"path": str(ssh_key)})
++    assert "protected secret path" in r_ssh.get("error", "").lower()
++
++    r_env = mcp_tools.call_tool("read_file", {"path": os.path.expanduser("~/.config/remote-harness-mcp/standalone.env")})
++    assert "protected secret path" in r_env.get("error", "").lower()
++
++    w_ssh = mcp_tools.call_tool("write_file", {"path": str(tmp_path / ".ssh" / "authorized_keys"), "content": "x"})
++    assert "protected path" in w_ssh.get("error", "").lower()
++
++    if os.name == "nt":
++        w_win = mcp_tools.call_tool("write_file", {"path": r"C:\Windows\rhm_guard_probe.txt", "content": "x"})
++        assert "protected path" in w_win.get("error", "").lower()
++
++    w_self = mcp_tools.call_tool("write_file", {"path": os.path.join(mcp_tools._RUNTIME_ROOT, "core", "mcp_tools.py"), "content": "x"})
++    assert "protected path" in w_self.get("error", "").lower()
++
++    # Dangerous commands blocked across bash_exec, run_script, run_job
++    for tool, args in (
++        ("bash_exec", {"command": "type standalone.env"}),
++        ("bash_exec", {"command": "bcdedit /enum"}),
++        ("run_script", {"lang": "powershell", "code": "Remove-Item -Recurse -Force C:\\Windows"}),
++        ("run_job", {"command": "diskpart"}),
++    ):
++        res = mcp_tools.call_tool(tool, args)
++        assert "protected host guardrail" in res.get("error", "").lower(), (tool, args, res)
++
++    # Normal workspace files & scripts still work
++    ok_w = mcp_tools.call_tool("write_file", {"path": str(tmp_path / "ok.txt"), "content": "hello"})
++    assert ok_w.get("ok") is True
++    ok_r = mcp_tools.call_tool("read_file", {"path": str(tmp_path / "ok.txt")})
++    assert "hello" in (ok_r.get("text") or ok_r.get("content") or str(ok_r))
++
++    # Explicit opt-out works
++    monkeypatch.setenv("MESH_PROTECT_SENSITIVE_PATHS", "0")
++    opt_out = mcp_tools.call_tool("read_file", {"path": str(ssh_key)})
++    assert "PRIVATE" in (opt_out.get("text") or opt_out.get("content") or str(opt_out))

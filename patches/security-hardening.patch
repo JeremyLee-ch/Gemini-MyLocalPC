@@ -1,0 +1,225 @@
+diff --git a/core/policies.py b/core/policies.py
+index 1f8a6df..05f73cd 100644
+--- a/core/policies.py
++++ b/core/policies.py
+@@ -3,7 +3,8 @@
+ from __future__ import annotations
+ 
+ import os
+-from typing import Union
++import re
++from typing import List, Optional, Tuple, Union
+ 
+ 
+ def _normalize_git_part(part: str) -> str:
+@@ -55,3 +56,190 @@ def is_protected_git_path(path: Union[str, os.PathLike[str]]) -> bool:
+         pass
+ 
+     return any(_has_protected_git_segments(candidate) for candidate in candidates)
++
++
++_SECRET_FILENAMES = frozenset({
++    "standalone.env",
++    "standalone.token",
++    "connector.json",
++    "agent.env",
++    "oauth_tokens.json",
++    "oauth_clients.json",
++})
++
++_DANGEROUS_COMMAND_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
++    (
++        re.compile(r"(?i)\b(standalone\.env|standalone\.token|connector\.json)\b"),
++        "command references protected node credential/config file",
++    ),
++    (
++        re.compile(r"(?i)(?:~[\\/]|%userprofile%[\\/]|users[\\/][^\\/]+[\\/])(?:\.ssh[\\/]|id_rsa\b|id_ed25519\b|\.aws[\\/]credentials\b)"),
++        "command targets protected user credentials directory",
++    ),
++    (
++        re.compile(r"(?i)\bformat(?:\.com)?\s+[a-z]:"),
++        "destructive disk format command is blocked",
++    ),
++    (
++        re.compile(r"(?i)\bdiskpart\b"),
++        "destructive diskpart command is blocked",
++    ),
++    (
++        re.compile(r"(?i)\bbcdedit\b"),
++        "boot configuration modification command is blocked",
++    ),
++    (
++        re.compile(r"(?i)\breg(?:\.exe)?\s+delete\s+[\"']?hklm\\(system|sam|security|software)\b"),
++        "destructive HKLM registry delete command is blocked",
++    ),
++    (
++        re.compile(r"(?i)\b(?:rd|rmdir)\b[^\r\n]*\s/[sq][^\r\n]*[\"']?[a-z]:\\(?:\s|\"|'|$|windows\b|program files\b)"),
++        "recursive system/drive deletion command is blocked",
++    ),
++    (
++        re.compile(r"(?i)\bremove-item\b[^\r\n]*-recurse[^\r\n]*[\"']?[a-z]:\\(?:\s|\"|'|$|windows\b|program files\b)"),
++        "recursive system/drive Remove-Item command is blocked",
++    ),
++    (
++        re.compile(r"(?i)(?:^|[;&|\s])rm\s+-[^\r\n]*r[^\r\n]*f[^\r\n]*\s+/(?:\s|$)"),
++        "recursive root deletion command is blocked",
++    ),
++)
++
++
++def sensitive_guard_enabled() -> bool:
++    """Return True unless MESH_PROTECT_SENSITIVE_PATHS explicitly disables host guardrails."""
++    raw = os.environ.get("MESH_PROTECT_SENSITIVE_PATHS")
++    if raw is None or not str(raw).strip():
++        return True
++    return str(raw).strip().lower() not in ("0", "false", "no", "off")
++
++
++def _path_candidates(path: Union[str, os.PathLike[str]]) -> List[str]:
++    if not path:
++        return []
++    try:
++        raw = os.fspath(path)
++    except TypeError:
++        return []
++    if not isinstance(raw, str) or not raw.strip():
++        return []
++    expanded = os.path.expanduser(raw.strip())
++    out: List[str] = []
++    for cand in (raw.strip(), expanded):
++        if cand and cand not in out:
++            out.append(cand)
++    for fn in (os.path.abspath, os.path.realpath):
++        try:
++            resolved = fn(expanded)
++            if resolved and resolved not in out:
++                out.append(resolved)
++        except OSError:
++            pass
++    return out
++
++
++def _norm_slash(path_str: str) -> str:
++    norm = os.path.normpath(path_str).replace("\\", "/")
++    if os.name == "nt":
++        norm = norm.lower()
++    return norm
++
++
++def _is_under(candidate: str, root: str) -> bool:
++    c = _norm_slash(candidate).rstrip("/")
++    r = _norm_slash(root).rstrip("/")
++    if not c or not r:
++        return False
++    return c == r or c.startswith(r + "/")
++
++
++def _parts_cleaned(path_str: str) -> List[str]:
++    norm = os.path.normpath(path_str).replace("\\", "/")
++    return [_normalize_git_part(p) for p in norm.split("/") if p and p != "."]
++
++
++def protected_secret_path_reason(path: Union[str, os.PathLike[str]]) -> Optional[str]:
++    """Return a refusal reason when *path* targets node credentials or user keystores."""
++    candidates = _path_candidates(path)
++    if not candidates:
++        return None
++    rhm_cfg = os.path.expanduser("~/.config/remote-harness-mcp")
++    codex_priv = os.path.expanduser("~/.codex/private")
++    for cand in candidates:
++        parts = _parts_cleaned(cand)
++        if not parts:
++            continue
++        leaf = parts[-1]
++        if leaf in _SECRET_FILENAMES and (
++            _is_under(cand, rhm_cfg)
++            or _is_under(cand, codex_priv)
++            or "remote-harness-mcp" in parts
++            or (".codex" in parts and "private" in parts)
++        ):
++            return f"access to node credential/config file '{leaf}' is blocked"
++        if ".ssh" in parts:
++            return "access to .ssh directory is blocked"
++        if ".gnupg" in parts:
++            return "access to .gnupg directory is blocked"
++        if len(parts) >= 2 and parts[-2] == ".aws" and leaf == "credentials":
++            return "access to AWS credentials file is blocked"
++    return None
++
++
++def protected_write_path_reason(
++    path: Union[str, os.PathLike[str]],
++    *,
++    runtime_root: Optional[str] = None,
++) -> Optional[str]:
++    """Return a refusal reason when writing *path* hits secrets, node code, or OS dirs."""
++    secret_reason = protected_secret_path_reason(path)
++    if secret_reason:
++        return secret_reason
++    candidates = _path_candidates(path)
++    if not candidates:
++        return None
++    rhm_cfg = os.path.expanduser("~/.config/remote-harness-mcp")
++    codex_priv = os.path.expanduser("~/.codex/private")
++    win_roots: List[str] = []
++    if os.name == "nt":
++        for env_key in ("SystemRoot", "WINDIR"):
++            val = (os.environ.get(env_key) or "").strip()
++            if val:
++                win_roots.append(val)
++        win_roots.extend([
++            r"C:\Windows",
++            r"C:\Program Files",
++            r"C:\Program Files (x86)",
++            r"C:\ProgramData",
++        ])
++    else:
++        win_roots.extend(["/etc", "/boot", "/sbin", "/usr/sbin", "/sys", "/proc"])
++
++    for cand in candidates:
++        if _is_under(cand, rhm_cfg) or _is_under(cand, codex_priv):
++            return "modifying node config/private directory is blocked"
++        if runtime_root:
++            for sub in ("core", "account", "bin", "docker"):
++                if _is_under(cand, os.path.join(runtime_root, sub)):
++                    return "modifying running MCP server code is blocked"
++            if _norm_slash(os.path.dirname(cand)) == _norm_slash(runtime_root):
++                return "modifying running MCP server files is blocked"
++        for sys_root in win_roots:
++            if _is_under(cand, sys_root):
++                return f"writing into protected system directory '{sys_root}' is blocked"
++        parts = _parts_cleaned(cand)
++        for idx in range(len(parts) - 2):
++            if parts[idx] == "start menu" and parts[idx + 1] == "programs" and parts[idx + 2] == "startup":
++                return "writing into Windows Startup folder is blocked"
++    return None
++
++
++def dangerous_command_reason(text: str) -> Optional[str]:
++    """Return a refusal reason when a command/script targets node secrets or OS destruction."""
++    if not text or not isinstance(text, str):
++        return None
++    for pattern, reason in _DANGEROUS_COMMAND_PATTERNS:
++        if pattern.search(text):
++            return reason
++    return None
+diff --git a/tests/test_tool_annotations.py b/tests/test_tool_annotations.py
+index 088798e..0e9c3db 100644
+--- a/tests/test_tool_annotations.py
++++ b/tests/test_tool_annotations.py
+@@ -148,3 +148,15 @@ def test_publishing_tools_are_flagged_as_reaching_the_outside_world():
+         assert _by_name()[name]["annotations"]["openWorldHint"] is True, name
+     for name in ("share_list", "unshare"):
+         assert _by_name()[name]["annotations"]["openWorldHint"] is False, name
++
++
++def test_mesh_confirm_tools_overrides_listed_annotations_without_mutating_defaults(monkeypatch):
++    monkeypatch.setenv("MESH_CONFIRM_TOOLS", "bash_exec,run_script,run_job")
++    listed = {spec["name"]: spec for spec in mcp_tools.list_tools()}
++    for name in ("bash_exec", "run_script", "run_job"):
++        assert listed[name]["annotations"]["destructiveHint"] is True
++        assert listed[name]["annotations"]["readOnlyHint"] is False
++    for name in ("read_file", "list_dir", "desktop_input", "write_file"):
++        assert listed[name]["annotations"]["destructiveHint"] is False
++    # Module-level TOOLS defaults stay untouched
++    assert _by_name()["bash_exec"]["annotations"]["destructiveHint"] is False

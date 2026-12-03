@@ -1,0 +1,12 @@
+{
+  "upstream_repo": "https://github.com/LevRa7/remote-harness-mcp",
+  "upstream_license": "MIT",
+  "upstream_version": "0.7.6",
+  "upstream_commit": "60eda80aee46cc446a72e6fd8d2819f5a526524f",
+  "archive_zip_url": "https://github.com/LevRa7/remote-harness-mcp/archive/60eda80aee46cc446a72e6fd8d2819f5a526524f.zip",
+  "patches": [
+    "scheduler-fix.patch",
+    "gui-and-runscript-fix.patch",
+    "security-hardening.patch"
+  ]
+}

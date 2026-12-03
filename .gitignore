@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+standalone.env
+connector*.json
+connector-url.txt
+*.log
+.venv/
+.rhm-staging/
+Thumbs.db
+.DS_Store
